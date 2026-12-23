@@ -1,0 +1,12 @@
+.gradle/
+.kotlin/
+.idea/
+build/
+*/build/
+local.properties
+*.iml
+*.jks
+*.keystore
+secrets.*
+bsnl-private.*
+*.log
