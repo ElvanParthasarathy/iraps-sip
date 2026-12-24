@@ -94,6 +94,7 @@ class IraRtpMediaEngine(
 
     private val callRecorder = IraCallRecorder(appContext, logFn)
     private val softwareDsp = IraSoftwareDsp(8000)
+    private val rxLeveler = IraRxLeveler()
 
     private val jitterBuffer = IraJitterBuffer(
         frameSize = 160,
@@ -246,6 +247,7 @@ class IraRtpMediaEngine(
             inbandDtmfSampleOffset = 0L
             onHold = false
             softwareDsp.reset()
+            rxLeveler.reset()
             jitterBuffer.reset()
             plc.reset()
             if (debugRxCapture) startDebugCapture()
@@ -836,6 +838,7 @@ class IraRtpMediaEngine(
                         logFn("[AUDIO] RX routed into adaptive jitter buffer (PLC=$enablePlc)")
                     }
                 } else {
+                    rxLeveler.processRx(pcm, samples)
                     if (callRecorder.isRecording()) callRecorder.pushRxFrame(pcm, samples)
                     spkPeak.set(peak)
                     val trk = audioTrack
@@ -886,6 +889,8 @@ class IraRtpMediaEngine(
                     playPcm.fill(0)
                 }
             }
+
+            rxLeveler.processRx(playPcm, IraJitterBuffer.FRAME_SIZE)
 
             if (speakerGainPercent != 100) {
                 IraSoftwareDsp.applyGain(playPcm, IraJitterBuffer.FRAME_SIZE, speakerGainPercent)

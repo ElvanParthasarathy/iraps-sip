@@ -3,6 +3,8 @@ package com.iraparthasarathy.sip
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tanh
 
 /**
  * Pure-Kotlin clean-room speech conditioning helper (zero GPLv2, zero native libs).
@@ -93,5 +95,70 @@ class IraSoftwareDsp(private val sampleRate: Int = 8000) {
             }
             return true
         }
+    }
+}
+
+/**
+ * VoLTE-style incoming (RX-only) loudness leveler + soft-knee limiter.
+ *
+ * - Leaves outgoing (TX) microphone audio 100% untouched.
+ * - Noise-floor guard prevents boosting landline hiss during silence/pauses.
+ * - Gently lifts quiet speech up to +4.3 dB (1.65x max) with smooth attack/release.
+ * - Soft-knee tanh limiter above 24000 (~-2.7 dBFS) stops loud shouts from hard-clipping.
+ */
+class IraRxLeveler {
+    private var smoothedRms = 0f
+    private var currentGain = 1.0f
+
+    fun reset() {
+        smoothedRms = 0f
+        currentGain = 1.0f
+    }
+
+    fun processRx(pcm: ShortArray, count: Int) {
+        if (count <= 0) return
+
+        var sumSq = 0.0
+        for (i in 0 until count) {
+            val s = pcm[i].toDouble()
+            sumSq += s * s
+        }
+        val rms = sqrt(sumSq / count).toFloat()
+
+        val targetGain: Float
+        if (rms < NOISE_FLOOR_RMS) {
+            // Silence or faint line hiss: gently relax back to unity so noise never pumps.
+            targetGain = 1.0f
+        } else {
+            val envCoeff = if (rms > smoothedRms) 0.35f else 0.12f
+            smoothedRms = if (smoothedRms == 0f) rms else smoothedRms + envCoeff * (rms - smoothedRms)
+            targetGain = (TARGET_RMS / smoothedRms).coerceIn(1.0f, MAX_GAIN)
+        }
+
+        // Fast attack when reducing gain (loud caller), smooth release when lifting quiet voice.
+        val gCoeff = if (targetGain < currentGain) 0.25f else 0.06f
+        currentGain += gCoeff * (targetGain - currentGain)
+
+        for (i in 0 until count) {
+            val x = pcm[i].toFloat() * currentGain
+            val mag = abs(x)
+            val limited = if (mag <= LIMIT_KNEE) {
+                x
+            } else {
+                val sign = if (x >= 0f) 1f else -1f
+                val headroom = LIMIT_CEIL - LIMIT_KNEE
+                val compressed = LIMIT_KNEE + headroom * tanh(((mag - LIMIT_KNEE) / headroom).toDouble()).toFloat()
+                sign * compressed
+            }
+            pcm[i] = limited.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
+    }
+
+    private companion object {
+        const val NOISE_FLOOR_RMS = 280f   // ~-41 dBFS — avoids lifting idle landline hiss
+        const val TARGET_RMS = 4200f       // ~-18 dBFS — comfortable VoLTE speech level
+        const val MAX_GAIN = 1.65f         // ~+4.3 dB max gentle lift
+        const val LIMIT_KNEE = 24000f      // ~-2.7 dBFS — linear below this threshold
+        const val LIMIT_CEIL = 31500f      // prevents digital hard clipping
     }
 }
