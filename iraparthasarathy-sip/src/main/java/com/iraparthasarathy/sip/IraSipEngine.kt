@@ -346,6 +346,7 @@ class IraSipEngine(context: Context) {
             networkDirty = true
             if (config.useForegroundService) {
                 try { IraCallForegroundService.stop(appContext) } catch (_: Exception) {}
+                try { IraCallForegroundService.dismissReady(appContext) } catch (_: Exception) {}
             }
             log("[ENGINE] Turned OFF cleanly (safe to use another phone)")
             publishState()
@@ -1010,7 +1011,15 @@ class IraSipEngine(context: Context) {
                 regLastOkMs = nowOk
                 networkDirty = false
                 log("[REG] OK! RTT=${lastRegRttMs}ms NAT=${effectiveIp()}:${effectivePort()} (local=$localIp:$localSipPort)")
-                startForegroundIfEnabled("Ready for BSNL calls")
+                if (config.useForegroundService && callState == IraCallState.IDLE) {
+                    IraCallForegroundService.notifyReady(
+                        appContext,
+                        config.notificationTitle,
+                        "Ready for BSNL calls",
+                        config.hostActivityClassName,
+                        config.notificationSmallIconResId
+                    )
+                }
                 publishState()
                 val dial = pendingDialAfterRegister
                 if (dial != null) {
@@ -1255,10 +1264,19 @@ class IraSipEngine(context: Context) {
         incomingInviteMsg = null
         lastInvChallenge = null
         callAnsweredMs = 0L
-        if (config.useForegroundService && regState != IraRegState.REGISTERED) {
+        if (config.useForegroundService) {
             try { IraCallForegroundService.stop(appContext) } catch (_: Exception) {}
-        } else if (config.useForegroundService) {
-            startForegroundIfEnabled("Ready for BSNL calls", connected = false)
+            if (regState == IraRegState.REGISTERED) {
+                IraCallForegroundService.notifyReady(
+                    appContext,
+                    config.notificationTitle,
+                    "Ready for BSNL calls",
+                    config.hostActivityClassName,
+                    config.notificationSmallIconResId
+                )
+            } else {
+                IraCallForegroundService.dismissReady(appContext)
+            }
         }
         log("[CALL] Ended ($reason)")
         mainHandler.post { listeners.forEach { it.onCallEnded(reason) } }
