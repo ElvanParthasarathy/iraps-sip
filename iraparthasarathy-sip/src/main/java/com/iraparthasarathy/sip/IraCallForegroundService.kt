@@ -20,16 +20,30 @@ class IraCallForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_HOLD -> {
+                onToggleHold?.invoke()
+                return START_STICKY
+            }
+            ACTION_TOGGLE_RECORD -> {
+                onToggleRecord?.invoke()
+                return START_STICKY
+            }
         }
         ensureChannel()
         val title = intent?.getStringExtra(EXTRA_TITLE) ?: "BSNL SIP Call Active"
         val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Call in progress"
         val hostActivity = intent?.getStringExtra(EXTRA_HOST_ACTIVITY)
-        val notification = buildNotification(title, text, hostActivity)
+        val smallIconRes = intent?.getIntExtra(EXTRA_SMALL_ICON, 0) ?: 0
+        val showActions = intent?.getBooleanExtra(EXTRA_CONNECTED, false) ?: false
+        val onHold = intent?.getBooleanExtra(EXTRA_ON_HOLD, false) ?: false
+        val recording = intent?.getBooleanExtra(EXTRA_RECORDING, false) ?: false
+        val notification = buildNotification(title, text, hostActivity, smallIconRes, showActions, onHold, recording)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         } else {
@@ -50,7 +64,15 @@ class IraCallForegroundService : Service() {
         }
     }
 
-    private fun buildNotification(title: String, text: String, hostActivity: String?): Notification {
+    private fun buildNotification(
+        title: String,
+        text: String,
+        hostActivity: String?,
+        smallIconRes: Int,
+        showCallActions: Boolean,
+        onHold: Boolean,
+        recording: Boolean
+    ): Notification {
         val openIntent: Intent? = try {
             if (!hostActivity.isNullOrBlank()) {
                 Intent().setClassName(this, hostActivity).apply {
@@ -69,13 +91,37 @@ class IraCallForegroundService : Service() {
                 this, 0, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
         }
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.sym_call_outgoing)
+        val resolvedIcon = if (smallIconRes != 0) smallIconRes else android.R.drawable.sym_call_outgoing
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(resolvedIcon)
             .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
             .apply { if (pi != null) setContentIntent(pi) }
-            .build()
+
+        if (showCallActions) {
+            val holdPi = PendingIntent.getService(
+                this, 1,
+                Intent(this, IraCallForegroundService::class.java).setAction(ACTION_TOGGLE_HOLD),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val recPi = PendingIntent.getService(
+                this, 2,
+                Intent(this, IraCallForegroundService::class.java).setAction(ACTION_TOGGLE_RECORD),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder.addAction(
+                if (onHold) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
+                if (onHold) "Unhold" else "Hold",
+                holdPi
+            )
+            builder.addAction(
+                android.R.drawable.ic_btn_speak_now,
+                if (recording) "Stop Rec" else "Record",
+                recPi
+            )
+        }
+        return builder.build()
     }
 
     companion object {
@@ -84,13 +130,35 @@ class IraCallForegroundService : Service() {
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_TEXT = "text"
         private const val EXTRA_HOST_ACTIVITY = "host_activity"
+        private const val EXTRA_SMALL_ICON = "small_icon"
+        private const val EXTRA_CONNECTED = "connected"
+        private const val EXTRA_ON_HOLD = "on_hold"
+        private const val EXTRA_RECORDING = "recording"
         private const val ACTION_STOP = "com.iraparthasarathy.sip.STOP_CALL_SVC"
+        private const val ACTION_TOGGLE_HOLD = "com.iraparthasarathy.sip.TOGGLE_HOLD"
+        private const val ACTION_TOGGLE_RECORD = "com.iraparthasarathy.sip.TOGGLE_RECORD"
 
-        fun start(context: Context, title: String, text: String, hostActivityClassName: String?) {
+        @Volatile var onToggleHold: (() -> Unit)? = null
+        @Volatile var onToggleRecord: (() -> Unit)? = null
+
+        fun start(
+            context: Context,
+            title: String,
+            text: String,
+            hostActivityClassName: String?,
+            smallIconResId: Int = 0,
+            connected: Boolean = false,
+            onHold: Boolean = false,
+            recording: Boolean = false
+        ) {
             val i = Intent(context, IraCallForegroundService::class.java)
                 .putExtra(EXTRA_TITLE, title)
                 .putExtra(EXTRA_TEXT, text)
                 .putExtra(EXTRA_HOST_ACTIVITY, hostActivityClassName)
+                .putExtra(EXTRA_SMALL_ICON, smallIconResId)
+                .putExtra(EXTRA_CONNECTED, connected)
+                .putExtra(EXTRA_ON_HOLD, onHold)
+                .putExtra(EXTRA_RECORDING, recording)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(i)
             } else {

@@ -1,6 +1,11 @@
 package com.iraparthasarathy.sip
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -8,7 +13,9 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -57,8 +64,10 @@ class IraSipEngine(context: Context) {
     @Volatile private var sipSocket: DatagramSocket? = null
     private var rxThread: Thread? = null
     private val running = AtomicBoolean(false)
+    private val paused = AtomicBoolean(false)
 
     @Volatile private var localIp = "0.0.0.0"
+    @Volatile private var wifiGateway = ""
     @Volatile private var localSipPort = 0
     @Volatile private var natIp = ""
     @Volatile private var natPort = 0
@@ -68,9 +77,18 @@ class IraSipEngine(context: Context) {
     @Volatile private var regFromTag = newTag()
     @Volatile private var regCseq = 1
     @Volatile private var regLastOkMs = 0L
+    @Volatile private var regSendMs = 0L
+    @Volatile private var lastRegRttMs = -1L
+    @Volatile private var regDownSinceMs = 0L
     @Volatile private var regAuthRetries = 0
+    @Volatile private var lastRegisterExpires = 300
+    @Volatile private var lastRegisterPacket: ByteArray? = null
+    @Volatile private var lastRegisterSeqTag = 0
+    @Volatile private var regRetryCount = 0
     @Volatile private var networkDirty = false
     @Volatile private var wifiStatus = "WAIT"
+    @Volatile private var pendingDtmfSequence: String = ""
+    @Volatile private var onHoldState: Boolean = false
 
     private val nextRtpPort = AtomicInteger(16000)
 
@@ -78,6 +96,7 @@ class IraSipEngine(context: Context) {
     @Volatile private var callState = IraCallState.IDLE
     @Volatile private var callNumber = ""
     @Volatile private var callId = ""
+    @Volatile private var lastCancelledCallId = ""
     @Volatile private var localTag = ""
     @Volatile private var remoteTag = ""
     @Volatile private var remoteContactUri = ""
@@ -100,18 +119,19 @@ class IraSipEngine(context: Context) {
 
     private var keepAliveTask: ScheduledFuture<*>? = null
     private var watchdogTask: ScheduledFuture<*>? = null
+    private var regRetryTask: ScheduledFuture<*>? = null
     private var rebindTask: Runnable? = null
     @Volatile private var lastNetworkHandle: Long = -1L
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             wifiStatus = "WIFI UP"
-            if (!config.autoRotateSipPortOnWifiChange) {
+            if (paused.get() || !config.autoRotateSipPortOnWifiChange) {
                 publishState()
                 return
             }
             val handle = network.networkHandle
-            if (handle == lastNetworkHandle && !networkDirty && regState == IraRegState.REGISTERED) return
+            if (handle == lastNetworkHandle && !networkDirty && (regState == IraRegState.REGISTERED || regState == IraRegState.REGISTERING)) return
             lastNetworkHandle = handle
             log("[NET] Network available -> scheduling fresh SIP socket + REGISTER")
             scheduleAutoReset("wifi-available", 2000)
@@ -131,7 +151,7 @@ class IraSipEngine(context: Context) {
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            if (!config.autoRotateSipPortOnWifiChange) return
+            if (paused.get() || !config.autoRotateSipPortOnWifiChange) return
             val newIp = linkProperties.linkAddresses
                 .map { it.address }
                 .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
@@ -160,6 +180,23 @@ class IraSipEngine(context: Context) {
         media.rtpPortEnd = newConfig.rtpPortEnd
         media.fastRc0HealEnabled = newConfig.fastRc0HealEnabled
         media.txLossHealPct = newConfig.txLossHealPct
+        media.playBufferMultiplier = newConfig.playBufferMultiplier
+        media.enableAec = newConfig.enableAec
+        media.enableNoiseSuppressor = newConfig.enableNoiseSuppressor
+        media.enableAgc = newConfig.enableAgc
+        media.enableSoftwareDspFallback = newConfig.enableSoftwareDspFallback
+        media.micGainPercent = newConfig.micGainPercent.coerceIn(50, 200)
+        media.speakerGainPercent = newConfig.speakerGainPercent.coerceIn(50, 200)
+        media.useVoiceCommSource = newConfig.useVoiceCommSource
+        media.urgentAudioPriority = newConfig.urgentAudioPriority
+        media.enableJitterBuffer = newConfig.enableJitterBuffer
+        media.enablePlc = newConfig.enablePlc
+        media.debugRxCapture = newConfig.debugRxCapture
+        media.inbandDtmfMode = (newConfig.dtmfMode == IraDtmfMode.INBAND)
+        media.autoRecordCalls = newConfig.autoRecordCalls
+        media.recordStereo = newConfig.recordStereo
+        media.recordFormat = newConfig.recordFormat
+        media.recordingAutoDeleteDays = newConfig.recordingAutoDeleteDays
         nextRtpPort.compareAndSet(16000, alignEven(newConfig.rtpPortStart))
         if (reregisterIfRunning && running.get() && newConfig.isConfigured && callState == IraCallState.IDLE) {
             register("config-updated")
@@ -171,7 +208,11 @@ class IraSipEngine(context: Context) {
         if (!running.compareAndSet(false, true)) return
 
         localIp = findLocalIpv4()
+        wifiGateway = findGatewayIpv4()
         wifiStatus = if (localIp != "0.0.0.0") "WIFI OK" else "NO IP"
+        IraCallForegroundService.onToggleHold = { setHold(!onHoldState) }
+        IraCallForegroundService.onToggleRecord = { toggleRecording() }
+        lastNetworkHandle = try { cm.activeNetwork?.networkHandle ?: -1L } catch (_: Exception) { -1L }
         try {
             val req = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
@@ -182,14 +223,24 @@ class IraSipEngine(context: Context) {
         }
 
         val kaSec = config.keepAliveSeconds.coerceIn(5, 120).toLong()
+        var lastQuietRetryMs = 0L
         keepAliveTask = exec.scheduleAtFixedRate({
             try {
-                if (regState == IraRegState.REGISTERED) {
+                if (!paused.get() && regState == IraRegState.REGISTERED) {
                     sendRaw("\r\n".toByteArray(), config.effectiveProxyHost, config.effectiveProxyPort)
                     val refreshMs = (config.registerExpirySeconds * 900L).coerceAtLeast(30_000L)
                     if (System.currentTimeMillis() - regLastOkMs > refreshMs) {
                         log("[REG] Refresh timer -> sending re-REGISTER")
                         sendRegister(withAuth = null, expires = config.registerExpirySeconds)
+                    }
+                } else if (!paused.get() && config.isConfigured && regState == IraRegState.ERROR &&
+                    regMessage == "REG TIMEOUT" && wifiStatus != "WIFI LOST" && callState == IraCallState.IDLE
+                ) {
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastQuietRetryMs >= 180_000L) {
+                        lastQuietRetryMs = nowMs
+                        log("[REG] Quiet backoff retry (every 3m until BSNL voice VLAN replies)")
+                        register("quiet-backoff")
                     }
                 }
             } catch (_: Exception) {}
@@ -211,6 +262,7 @@ class IraSipEngine(context: Context) {
         try { cm.unregisterNetworkCallback(networkCallback) } catch (_: Exception) {}
         keepAliveTask?.cancel(true)
         watchdogTask?.cancel(true)
+        regRetryTask?.cancel(true)
         try { IraCallForegroundService.stop(appContext) } catch (_: Exception) {}
         media.stop()
         closeSipSocket()
@@ -225,13 +277,26 @@ class IraSipEngine(context: Context) {
             publishState()
             return
         }
+        paused.set(false)
+        rebindTask?.let { mainHandler.removeCallbacks(it) }
+        rebindTask = null
         exec.execute {
             localIp = findLocalIpv4()
+            wifiGateway = findGatewayIpv4()
             if (localIp == "0.0.0.0") {
                 networkDirty = true
                 regState = IraRegState.NO_WIFI
                 regMessage = "NO WIFI"
+                if (regDownSinceMs == 0L) regDownSinceMs = System.currentTimeMillis()
                 log("[REG] Skip ($reason): no IPv4 yet -> waiting for Wi-Fi")
+                publishState()
+                return@execute
+            }
+            if (config.homeWifiOnly && config.homeWifiGateway.isNotBlank() && wifiGateway.isNotBlank() && wifiGateway != config.homeWifiGateway.trim()) {
+                networkDirty = true
+                regState = IraRegState.IDLE
+                regMessage = "AWAY WIFI"
+                log("[REG] Paused ($reason): current gateway $wifiGateway != home ${config.homeWifiGateway}")
                 publishState()
                 return@execute
             }
@@ -252,28 +317,59 @@ class IraSipEngine(context: Context) {
     }
 
     fun unregister() {
+        paused.set(true)
+        regRetryTask?.cancel(false)
+        lastRegisterPacket = null
+        rebindTask?.let { mainHandler.removeCallbacks(it) }
+        rebindTask = null
         exec.execute {
+            if (callState != IraCallState.IDLE) {
+                media.stop()
+                callState = IraCallState.IDLE
+            }
             if (regState == IraRegState.REGISTERED && sipSocket != null) {
                 regCseq++
+                regAuthRetries = 0
+                lastRegisterExpires = 0
                 sendRegister(withAuth = null, expires = 0)
                 log("[REG] Sent unregister (Expires: 0)")
+                try { Thread.sleep(350) } catch (_: Exception) {}
             }
+            closeSipSocket()
+            localSipPort = 0
+            natIp = ""
+            natPort = 0
             regState = IraRegState.IDLE
-            regMessage = "UNREGISTERED"
+            regMessage = "OFF (SAFE)"
             regLastOkMs = 0L
             pendingDialAfterRegister = null
+            networkDirty = true
+            if (config.useForegroundService) {
+                try { IraCallForegroundService.stop(appContext) } catch (_: Exception) {}
+            }
+            log("[ENGINE] Turned OFF cleanly (safe to use another phone)")
             publishState()
         }
     }
 
+    fun isPaused(): Boolean = paused.get()
+
     fun call(rawNumber: String) {
+        val trimmed = rawNumber.trim()
+        val commaIdx = trimmed.indexOf(',')
+        val dialPart = if (commaIdx >= 0) trimmed.substring(0, commaIdx) else trimmed
+        val dtmfAfter = if (commaIdx >= 0) trimmed.substring(commaIdx) else ""
         val number = if (config.normalizeIndianNumbers) {
-            IraBsnlDialPlan.normalize(rawNumber)
+            IraBsnlDialPlan.normalize(dialPart)
         } else {
-            rawNumber.trim()
+            dialPart.trim()
         }
         if (number.isEmpty()) return
         exec.execute {
+            if (paused.get()) {
+                log("[CALL] Engine is OFF — turn ON before calling")
+                return@execute
+            }
             if (!config.isConfigured) {
                 log("[CALL] Configure SIP credentials first")
                 return@execute
@@ -281,6 +377,10 @@ class IraSipEngine(context: Context) {
             if (callState != IraCallState.IDLE) {
                 log("[CALL] Call already active ($callState)")
                 return@execute
+            }
+            pendingDtmfSequence = dtmfAfter
+            if (dtmfAfter.isNotEmpty()) {
+                log("[DTMF] Armed post-connect sequence (${dtmfAfter.length} chars)")
             }
             val regAge = if (regLastOkMs > 0) System.currentTimeMillis() - regLastOkMs else Long.MAX_VALUE
             val maxRegAge = (config.registerExpirySeconds * 860L).coerceAtLeast(30_000L)
@@ -305,6 +405,7 @@ class IraSipEngine(context: Context) {
             val sdpIp = parseSdpIp(inv.body)
             val sdpPort = parseSdpPort(inv.body)
             val pt = pickPayloadType(inv.body)
+            val (dtmfPt, dtmfNeg) = pickDtmfPayloadType(inv.body)
             if (sdpIp == null || sdpPort <= 0) {
                 log("[CALL] Incoming INVITE missing SDP")
                 return@execute
@@ -326,10 +427,12 @@ class IraSipEngine(context: Context) {
                 append(sdp)
             }
             sendRaw(resp.toByteArray(), incomingPeerIp, incomingPeerPort)
-            media.start(sdpIp, sdpPort, pt)
+            media.recordingNumber = callNumber
+            media.start(sdpIp, sdpPort, pt, dtmfPt, dtmfNeg)
             callState = IraCallState.CONNECTED
+            onHoldState = false
             callAnsweredMs = System.currentTimeMillis()
-            startForegroundIfEnabled("Connected: $callNumber")
+            startForegroundIfEnabled("Connected: $callNumber", connected = true)
             incomingInviteMsg = null
             log("[CALL] Answered incoming -> $sdpIp:$sdpPort PT=$pt localRtp=$rtpPort")
             publishState()
@@ -374,6 +477,7 @@ class IraSipEngine(context: Context) {
                         append("Content-Length: 0\r\n\r\n")
                     }
                     sendRaw(msg.toByteArray(), cfg.effectiveProxyHost, cfg.effectiveProxyPort)
+                    lastCancelledCallId = callId
                     log("[SIP] TX CANCEL (branch=$branch)")
                 }
                 IraCallState.CONNECTED -> sendBye()
@@ -391,6 +495,136 @@ class IraSipEngine(context: Context) {
     fun setSpeaker(enabled: Boolean) {
         media.setSpeaker(enabled)
         publishState()
+    }
+
+    fun playDtmf(digit: Char) {
+        val mode = config.dtmfMode
+        val useSipInfo = (mode == IraDtmfMode.SIP_INFO) || (mode == IraDtmfMode.AUTO && !media.dtmfNegotiated)
+        val useInband = (mode == IraDtmfMode.INBAND)
+        when {
+            useSipInfo -> sendDtmfSipInfo(digit)
+            useInband -> media.playDtmf(digit, forceInband = true)
+            else -> media.playDtmf(digit, forceInband = false)
+        }
+    }
+
+    fun stopDtmf() {
+        media.stopDtmf()
+    }
+
+    fun setHold(hold: Boolean) {
+        exec.execute {
+            if (callState != IraCallState.CONNECTED || onHoldState == hold) return@execute
+            onHoldState = hold
+            media.onHold = hold
+            val cfg = config
+            val advIp = effectiveIp()
+            val dir = if (hold) "sendonly" else "sendrecv"
+            val sdp = buildSdp(advIp, media.localRtpPort, direction = dir)
+            val targetUri = remoteContactUri.ifBlank { "sip:${cfg.effectiveProxyHost}:${cfg.effectiveProxyPort}" }
+            callCseq++
+            val branch = "z9hG4bK${newId().take(16)}"
+            val msg = buildString {
+                append("INVITE $targetUri SIP/2.0\r\n")
+                append("Via: SIP/2.0/UDP $advIp:${effectivePort()};rport;branch=$branch\r\n")
+                append("Max-Forwards: 70\r\n")
+                append("From: <sip:${cfg.username}@${cfg.effectiveDomain}>;tag=$localTag\r\n")
+                append("To: <sip:$callNumber@${cfg.effectiveDomain}>;tag=$remoteTag\r\n")
+                append("Call-ID: $callId\r\n")
+                append("CSeq: $callCseq INVITE\r\n")
+                append("User-Agent: ${cfg.userAgent}\r\n")
+                append("Contact: <sip:${cfg.username}@$advIp:${effectivePort()};ob>\r\n")
+                append("Content-Type: application/sdp\r\n")
+                append("Content-Length: ${sdp.toByteArray().size}\r\n\r\n")
+                append(sdp)
+            }
+            sendRaw(msg.toByteArray(), remoteTargetIp.ifBlank { cfg.effectiveProxyHost }, remoteTargetPort)
+            log("[CALL] ${if (hold) "HOLD" else "UNHOLD"} (TX re-INVITE a=$dir)")
+            startForegroundIfEnabled(if (hold) "On hold: $callNumber" else "Connected: $callNumber", connected = true)
+            publishState()
+        }
+    }
+
+    fun toggleRecording(): Boolean {
+        val nowRec = if (media.isRecording()) {
+            media.stopRecordingNow()
+            false
+        } else {
+            media.startRecordingNow()
+        }
+        if (callState == IraCallState.CONNECTED) {
+            startForegroundIfEnabled(if (onHoldState) "On hold: $callNumber" else "Connected: $callNumber", connected = true)
+        }
+        publishState()
+        return nowRec
+    }
+
+    fun runLineDiagnostics(): IraLineDiagnostics {
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val micOk = ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        return IraLineDiagnostics(
+            wifiIp = findLocalIpv4(),
+            wifiGateway = findGatewayIpv4(),
+            registered = regState == IraRegState.REGISTERED,
+            regMessage = regMessage,
+            regRttMs = lastRegRttMs,
+            serverConfigured = config.isConfigured,
+            micPermissionGranted = micOk,
+            aecAvailable = runCatching { AcousticEchoCanceler.isAvailable() }.getOrDefault(false),
+            nsAvailable = runCatching { NoiseSuppressor.isAvailable() }.getOrDefault(false),
+            agcAvailable = runCatching { AutomaticGainControl.isAvailable() }.getOrDefault(false),
+            dtmfNegotiated = media.dtmfNegotiated,
+            ignoringBatteryOptimizations = runCatching { pm.isIgnoringBatteryOptimizations(appContext.packageName) }.getOrDefault(false)
+        )
+    }
+
+    private fun sendDtmfSipInfo(digit: Char) {
+        exec.execute {
+            if (callState != IraCallState.CONNECTED) return@execute
+            val cfg = config
+            val targetUri = remoteContactUri.ifBlank { "sip:$callNumber@${cfg.effectiveDomain}" }
+            callCseq++
+            val body = "Signal=$digit\r\nDuration=160\r\n"
+            val branch = "z9hG4bK${newId().take(16)}"
+            val msg = buildString {
+                append("INFO $targetUri SIP/2.0\r\n")
+                append("Via: SIP/2.0/UDP ${effectiveIp()}:${effectivePort()};rport;branch=$branch\r\n")
+                append("Max-Forwards: 70\r\n")
+                append("From: <sip:${cfg.username}@${cfg.effectiveDomain}>;tag=$localTag\r\n")
+                append("To: <sip:$callNumber@${cfg.effectiveDomain}>;tag=$remoteTag\r\n")
+                append("Call-ID: $callId\r\n")
+                append("CSeq: $callCseq INFO\r\n")
+                append("Content-Type: application/dtmf-relay\r\n")
+                append("Content-Length: ${body.toByteArray().size}\r\n\r\n")
+                append(body)
+            }
+            sendRaw(msg.toByteArray(), remoteTargetIp.ifBlank { cfg.effectiveProxyHost }, remoteTargetPort)
+            log("[DTMF] TX SIP INFO digit='$digit'")
+        }
+    }
+
+    private fun schedulePendingDtmfSequence() {
+        val seq = pendingDtmfSequence
+        if (seq.isEmpty()) return
+        pendingDtmfSequence = ""
+        var delayMs = 0L
+        for (ch in seq) {
+            when (ch) {
+                ',' -> delayMs += 2000L
+                '0','1','2','3','4','5','6','7','8','9','*','#','A','B','C','D','a','b','c','d' -> {
+                    val d = ch.uppercaseChar()
+                    val atMs = delayMs
+                    exec.schedule({
+                        if (callState == IraCallState.CONNECTED) {
+                            log("[DTMF] Auto-dial pause digit='$d'")
+                            playDtmf(d)
+                            exec.schedule({ stopDtmf() }, 200L, TimeUnit.MILLISECONDS)
+                        }
+                    }, atMs, TimeUnit.MILLISECONDS)
+                    delayMs += 380L
+                }
+            }
+        }
     }
 
     fun healNow(reason: String = "manual") {
@@ -438,11 +672,20 @@ class IraSipEngine(context: Context) {
         natIp = effectiveIp(),
         localSipPort = localSipPort,
         wifiStatus = wifiStatus,
+        wifiGateway = wifiGateway,
         callState = callState,
         activeNumber = callNumber,
         healCount = healCount,
         muted = media.isMuted(),
         speakerOn = media.isSpeakerOn(),
+        onHold = onHoldState,
+        recording = media.isRecording(),
+        dtmfNegotiated = media.dtmfNegotiated,
+        lastRegRttMs = lastRegRttMs,
+        regDownSinceMs = regDownSinceMs,
+        aecActive = media.aecActive,
+        nsActive = media.nsActive,
+        agcActive = media.agcActive,
         media = media.stats()
     )
 
@@ -450,8 +693,9 @@ class IraSipEngine(context: Context) {
         networkDirty = true
         rebindTask?.let { mainHandler.removeCallbacks(it) }
         val r = Runnable {
-            if (!running.get()) return@Runnable
+            if (!running.get() || paused.get()) return@Runnable
             if (config.isConfigured && callState == IraCallState.IDLE) {
+                if (reason == "wifi-available" && !networkDirty && regState == IraRegState.REGISTERED) return@Runnable
                 register(reason)
             } else if (callState != IraCallState.IDLE && config.autoHealEnabled) {
                 log("[NET] $reason during active call -> triggering re-INVITE heal")
@@ -540,6 +784,7 @@ class IraSipEngine(context: Context) {
     }
 
     private fun sendRegister(withAuth: AuthChallenge?, expires: Int) {
+        lastRegisterExpires = expires
         val cfg = config
         val advIp = effectiveIp()
         val advPort = effectivePort()
@@ -564,8 +809,41 @@ class IraSipEngine(context: Context) {
             append(authLine)
             append("Content-Length: 0\r\n\r\n")
         }
-        sendRaw(msg.toByteArray(), cfg.effectiveProxyHost, cfg.effectiveProxyPort)
+        val bytes = msg.toByteArray()
+        lastRegisterPacket = bytes
+        lastRegisterSeqTag = regCseq
+        regRetryCount = 0
+        regSendMs = System.currentTimeMillis()
+        sendRaw(bytes, cfg.effectiveProxyHost, cfg.effectiveProxyPort)
         log("[SIP] TX REGISTER #$regCseq (via=$advIp:$advPort exp=$expires${if (withAuth != null) " +auth" else ""})")
+        if (expires > 0) scheduleRegisterRetry(regCseq, 600L)
+    }
+
+    private fun scheduleRegisterRetry(expectedCseq: Int, delayMs: Long) {
+        regRetryTask?.cancel(false)
+        regRetryTask = exec.schedule({
+            if (!running.get() || paused.get()) return@schedule
+            if (regState == IraRegState.REGISTERED || lastRegisterSeqTag != expectedCseq) return@schedule
+            val bytes = lastRegisterPacket ?: return@schedule
+            val attempt = ++regRetryCount
+            if (attempt > 4) {
+                if (regState == IraRegState.REGISTERING) {
+                    regState = IraRegState.ERROR
+                    regMessage = "REG TIMEOUT"
+                    log("[REG] Timeout after $attempt retries — tap SAVE & REG or toggle ON")
+                    publishState()
+                }
+                return@schedule
+            }
+            sendRaw(bytes, config.effectiveProxyHost, config.effectiveProxyPort)
+            log("[SIP] RETRY REGISTER #$expectedCseq (attempt $attempt)")
+            val nextDelay = when (attempt) {
+                1 -> 1200L
+                2 -> 2400L
+                else -> 4000L
+            }
+            scheduleRegisterRetry(expectedCseq, nextDelay)
+        }, delayMs, TimeUnit.MILLISECONDS)
     }
 
     private fun sendInitialInvite(number: String, withAuth: AuthChallenge? = null, isProxyAuth: Boolean = false) {
@@ -697,16 +975,20 @@ class IraSipEngine(context: Context) {
             log("[SIP] Ignoring stale REGISTER $code (cseq=$respCseq, current=$regCseq)")
             return
         }
+        regRetryTask?.cancel(false)
+        lastRegisterPacket = null
         when (code) {
             401, 407 -> {
+                if (paused.get() && lastRegisterExpires != 0) return
                 val hdr = if (code == 401) msg.header("WWW-Authenticate") else msg.header("Proxy-Authenticate")
                 val ch = parseAuthChallenge(hdr)
                 if (ch != null && regAuthRetries < 2) {
                     regAuthRetries++
                     regCseq++
                     log("[AUTH] Challenge realm=${ch.realm} qop=${ch.qop ?: "none"} alg=${ch.algorithm ?: "default"} (attempt $regAuthRetries)")
-                    sendRegister(ch, expires = config.registerExpirySeconds)
+                    sendRegister(ch, expires = lastRegisterExpires)
                 } else {
+                    if (paused.get()) return
                     regState = IraRegState.AUTH_FAILED
                     regMessage = "401 BAD AUTH"
                     pendingDialAfterRegister = null
@@ -715,12 +997,20 @@ class IraSipEngine(context: Context) {
                 }
             }
             200 -> {
+                if (paused.get() || lastRegisterExpires == 0) {
+                    log("[REG] Unregister confirmed (200 OK)")
+                    return
+                }
                 regState = IraRegState.REGISTERED
                 regMessage = "200 OK"
                 regAuthRetries = 0
-                regLastOkMs = System.currentTimeMillis()
+                val nowOk = System.currentTimeMillis()
+                lastRegRttMs = if (regSendMs > 0L) (nowOk - regSendMs).coerceAtLeast(0L) else -1L
+                regDownSinceMs = 0L
+                regLastOkMs = nowOk
                 networkDirty = false
-                log("[REG] OK! NAT=${effectiveIp()}:${effectivePort()} (local=$localIp:$localSipPort)")
+                log("[REG] OK! RTT=${lastRegRttMs}ms NAT=${effectiveIp()}:${effectivePort()} (local=$localIp:$localSipPort)")
+                startForegroundIfEnabled("Ready for BSNL calls")
                 publishState()
                 val dial = pendingDialAfterRegister
                 if (dial != null) {
@@ -740,7 +1030,25 @@ class IraSipEngine(context: Context) {
     }
 
     private fun handleInviteResponse(msg: SipMsg, code: Int, srcIp: String, srcPort: Int) {
-        if (msg.header("Call-ID") != callId) {
+        val respCallId = msg.header("Call-ID")
+        if (respCallId != callId) {
+            if (code >= 300 && respCallId == lastCancelledCallId && respCallId.isNotBlank()) {
+                val branch = Regex("branch=([^;\\s]+)").find(msg.header("Via"))?.groupValues?.get(1) ?: "z9hG4bK${newId().take(16)}"
+                val cseqNum = msg.header("CSeq").split(" ").firstOrNull() ?: "1"
+                val ack = buildString {
+                    append("ACK sip:${config.effectiveProxyHost} SIP/2.0\r\n")
+                    append("Via: SIP/2.0/UDP ${effectiveIp()}:${effectivePort()};rport;branch=$branch\r\n")
+                    append("Max-Forwards: 70\r\n")
+                    append("From: ${msg.header("From")}\r\n")
+                    append("To: ${msg.header("To")}\r\n")
+                    append("Call-ID: $respCallId\r\n")
+                    append("CSeq: $cseqNum ACK\r\n")
+                    append("Content-Length: 0\r\n\r\n")
+                }
+                sendRaw(ack.toByteArray(), srcIp, srcPort)
+                log("[SIP] TX ACK for $code on cancelled call")
+                return
+            }
             if (code == 200) {
                 val contact = extractContactUri(msg.header("Contact")) ?: "sip:$srcIp:$srcPort"
                 val destIp = Regex("sip:(?:[^@]+@)?([^:;>]+)").find(contact)?.groupValues?.get(1) ?: srcIp
@@ -794,7 +1102,8 @@ class IraSipEngine(context: Context) {
                 if (callState != IraCallState.CONNECTED) {
                     callState = IraCallState.CONNECTED
                     callAnsweredMs = System.currentTimeMillis()
-                    startForegroundIfEnabled("Connected: $callNumber")
+                    startForegroundIfEnabled("Connected: $callNumber", connected = true)
+                    schedulePendingDtmfSequence()
                 }
                 log("[CALL] 200 OK CONNECTED!")
             }
@@ -813,7 +1122,10 @@ class IraSipEngine(context: Context) {
             }
             code >= 300 -> {
                 sendAck(msg, isErrorAck = true)
-                log("[CALL] Failed: $code ${msg.reason}")
+                val warn = msg.header("Warning")
+                val reasonHdr = msg.header("Reason")
+                val detail = listOf(warn, reasonHdr).filter { it.isNotBlank() }.joinToString(" | ")
+                log("[CALL] Failed: $code ${msg.reason}${if (detail.isNotEmpty()) " ($detail)" else ""}")
                 resetCallState("fail-$code")
             }
         }
@@ -852,11 +1164,40 @@ class IraSipEngine(context: Context) {
             }
             "INVITE" -> {
                 val cid = msg.header("Call-ID")
+                if (callState != IraCallState.IDLE && cid != callId) {
+                    val busy = buildString {
+                        append("SIP/2.0 486 Busy Here\r\n")
+                        msg.headers("Via").forEach { append("Via: $it\r\n") }
+                        append("From: ${msg.header("From")}\r\n")
+                        append("To: ${appendTag(msg.header("To"), newTag())}\r\n")
+                        append("Call-ID: $cid\r\n")
+                        append("CSeq: ${msg.header("CSeq")}\r\n")
+                        append("Content-Length: 0\r\n\r\n")
+                    }
+                    sendRaw(busy.toByteArray(), srcIp, srcPort)
+                    log("[CALL] Busy-rejected 2nd incoming call (call waiting protection)")
+                    return
+                }
                 if (callState == IraCallState.IDLE) {
+                    val callerNum = Regex("sip:([^@;>]+)").find(msg.header("From"))?.groupValues?.get(1) ?: "Unknown"
+                    if (isNumberBlocked(callerNum)) {
+                        val rej = buildString {
+                            append("SIP/2.0 486 Busy Here\r\n")
+                            msg.headers("Via").forEach { append("Via: $it\r\n") }
+                            append("From: ${msg.header("From")}\r\n")
+                            append("To: ${appendTag(msg.header("To"), newTag())}\r\n")
+                            append("Call-ID: $cid\r\n")
+                            append("CSeq: ${msg.header("CSeq")}\r\n")
+                            append("Content-Length: 0\r\n\r\n")
+                        }
+                        sendRaw(rej.toByteArray(), srcIp, srcPort)
+                        log("[CALL] Blocked incoming call from $callerNum")
+                        return
+                    }
                     callId = cid
                     localTag = newTag()
                     remoteTag = extractRemoteTag(msg.header("From")) ?: ""
-                    callNumber = Regex("sip:([^@;>]+)").find(msg.header("From"))?.groupValues?.get(1) ?: "Unknown"
+                    callNumber = callerNum
                     incomingInviteMsg = msg
                     incomingPeerIp = srcIp
                     incomingPeerPort = srcPort
@@ -875,8 +1216,13 @@ class IraSipEngine(context: Context) {
                         append("Content-Length: 0\r\n\r\n")
                     }
                     sendRaw(ringing.toByteArray(), srcIp, srcPort)
-                    val caller = callNumber
-                    mainHandler.post { listeners.forEach { it.onIncomingCall(caller) } }
+                    mainHandler.post { listeners.forEach { it.onIncomingCall(callerNum) } }
+                    if (config.autoAnswerIncoming) {
+                        log("[CALL] Auto-answer enabled -> answering in 600ms")
+                        exec.schedule({
+                            if (callState == IraCallState.RINGING_IN) answer()
+                        }, 600L, TimeUnit.MILLISECONDS)
+                    }
                     publishState()
                 }
             }
@@ -888,16 +1234,20 @@ class IraSipEngine(context: Context) {
         val rtpPort = parseSdpPort(body)
         if (rtpPort <= 0) return
         val pt = pickPayloadType(body)
+        val (dtmfPt, dtmfNeg) = pickDtmfPayloadType(body)
         if (!media.stats().running) {
-            media.start(ip, rtpPort, pt)
+            media.recordingNumber = callNumber
+            media.start(ip, rtpPort, pt, dtmfPt, dtmfNeg)
         } else {
-            media.retarget(ip, rtpPort, pt)
+            media.retarget(ip, rtpPort, pt, dtmfPt, dtmfNeg)
         }
     }
 
     private fun resetCallState(reason: String) {
         media.stop()
         callState = IraCallState.IDLE
+        onHoldState = false
+        pendingDtmfSequence = ""
         callNumber = ""
         callId = ""
         remoteTag = ""
@@ -905,22 +1255,28 @@ class IraSipEngine(context: Context) {
         incomingInviteMsg = null
         lastInvChallenge = null
         callAnsweredMs = 0L
-        if (config.useForegroundService) {
+        if (config.useForegroundService && regState != IraRegState.REGISTERED) {
             try { IraCallForegroundService.stop(appContext) } catch (_: Exception) {}
+        } else if (config.useForegroundService) {
+            startForegroundIfEnabled("Ready for BSNL calls", connected = false)
         }
         log("[CALL] Ended ($reason)")
         mainHandler.post { listeners.forEach { it.onCallEnded(reason) } }
         publishState()
     }
 
-    private fun startForegroundIfEnabled(text: String) {
+    private fun startForegroundIfEnabled(text: String, connected: Boolean = false) {
         if (!config.useForegroundService) return
         try {
             IraCallForegroundService.start(
                 appContext,
                 config.notificationTitle,
                 text,
-                config.hostActivityClassName
+                config.hostActivityClassName,
+                smallIconResId = config.notificationSmallIconResId,
+                connected = connected,
+                onHold = onHoldState,
+                recording = media.isRecording()
             )
         } catch (_: Exception) {}
     }
@@ -928,17 +1284,17 @@ class IraSipEngine(context: Context) {
     private fun effectiveIp(): String = if (config.allowIpRewrite) natIp.ifBlank { localIp } else localIp
     private fun effectivePort(): Int = if (config.allowIpRewrite && natPort > 0) natPort else localSipPort
 
-    private fun buildSdp(ip: String, rtpPort: Int): String {
+    private fun buildSdp(ip: String, rtpPort: Int, direction: String = "sendrecv"): String {
         val sid = System.currentTimeMillis() / 1000L
         val codecs = if (config.preferPcma) "8 0 101" else "0 8 101"
         return buildString {
             append("v=0\r\n")
             append("o=- $sid $sid IN IP4 $ip\r\n")
-            append("s=IraParthasarathySIP\r\n")
+            append("s=IraPsSIP\r\n")
             append("c=IN IP4 $ip\r\n")
             append("t=0 0\r\n")
             append("m=audio $rtpPort RTP/AVP $codecs\r\n")
-            append("a=sendrecv\r\n")
+            append("a=$direction\r\n")
             if (config.preferPcma) {
                 append("a=rtpmap:8 PCMA/8000\r\n")
                 append("a=rtpmap:0 PCMU/8000\r\n")
@@ -1007,6 +1363,34 @@ class IraSipEngine(context: Context) {
             when { 8 in pts -> 8; 0 in pts -> 0; else -> 8 }
         } else {
             when { 0 in pts -> 0; 8 in pts -> 8; else -> 0 }
+        }
+    }
+
+    private fun pickDtmfPayloadType(body: String): Pair<Int, Boolean> {
+        val m = Regex("""a=rtpmap:(\d+)\s+telephone-event/8000""", RegexOption.IGNORE_CASE).find(body)
+        val pt = m?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 96..127 }
+        return if (pt != null) pt to true else 101 to false
+    }
+
+    private fun isNumberBlocked(caller: String): Boolean {
+        val rawList = config.blockedNumbers.trim()
+        if (rawList.isEmpty()) return false
+        val cleanCaller = caller.replace(Regex("[^0-9+]"), "")
+        return rawList.split(',', '\n', ';')
+            .map { it.trim().replace(Regex("[^0-9+]"), "") }
+            .filter { it.isNotEmpty() }
+            .any { cleanCaller == it || cleanCaller.endsWith(it) || it.endsWith(cleanCaller) }
+    }
+
+    private fun findGatewayIpv4(): String {
+        return try {
+            val active = cm.activeNetwork
+            val lp = if (active != null) cm.getLinkProperties(active) else null
+            lp?.routes
+                ?.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }
+                ?.gateway?.hostAddress ?: ""
+        } catch (_: Exception) {
+            ""
         }
     }
 

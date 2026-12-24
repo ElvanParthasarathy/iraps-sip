@@ -22,6 +22,28 @@ data class IraSipConfig(
     val preferPcma: Boolean = true,
     val rtpPortStart: Int = 16000,
     val rtpPortEnd: Int = 16996,
+    val playBufferMultiplier: Int = 2,
+    val enableAec: Boolean = true,
+    val enableNoiseSuppressor: Boolean = true,
+    val enableAgc: Boolean = true,
+    val enableSoftwareDspFallback: Boolean = true,
+    val micGainPercent: Int = 100,
+    val speakerGainPercent: Int = 100,
+    val useVoiceCommSource: Boolean = true,
+    val urgentAudioPriority: Boolean = true,
+    val enableJitterBuffer: Boolean = true,
+    val enablePlc: Boolean = true,
+    val debugRxCapture: Boolean = false,
+    val dtmfMode: IraDtmfMode = IraDtmfMode.AUTO,
+    val autoAnswerIncoming: Boolean = false,
+    val blockedNumbers: String = "",
+    val autoRecordCalls: Boolean = false,
+    val recordStereo: Boolean = true,
+    val recordFormat: IraRecordFormat = IraRecordFormat.WAV,
+    val recordingAutoDeleteDays: Int = 30,
+    val homeWifiOnly: Boolean = false,
+    val homeWifiGateway: String = "",
+    val dropAlertEnabled: Boolean = true,
     val autoRotateSipPortOnWifiChange: Boolean = true,
     val autoHealEnabled: Boolean = true,
     val fastRc0HealEnabled: Boolean = true,
@@ -34,8 +56,9 @@ data class IraSipConfig(
     val normalizeIndianNumbers: Boolean = true,
     val useForegroundService: Boolean = true,
     val notificationTitle: String = "BSNL SIP Call Active",
+    val notificationSmallIconResId: Int = 0,
     val hostActivityClassName: String? = null,
-    val userAgent: String = "IraParthasarathySIP/1.0",
+    val userAgent: String = "IraPsSIP/1.0",
     val enableDebugLogs: Boolean = true
 ) {
     val effectiveDomain: String
@@ -60,7 +83,7 @@ data class IraSipConfig(
 object IraBsnlPreset {
     const val DEFAULT_SERVER = ""
     const val DEFAULT_PORT = 5060
-    const val ENGINE_CODENAME = "iraparthasarathy-sip"
+    const val ENGINE_CODENAME = "iraps-sip"
     const val ENGINE_VERSION = "1.0.0"
 
     fun create(
