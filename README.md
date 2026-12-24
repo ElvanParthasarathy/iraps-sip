@@ -1,4 +1,4 @@
-# iraparthasarathy-sip (`iraps-sip`) — Pure-Kotlin Android SIP & RTP Engine
+# iraps-sip — Pure-Kotlin Android SIP & RTP Engine
 
 Pure-Kotlin, zero-NDK Android VoIP library (`.aar`) built for **BSNL FTTH SIP calling**, custom Android SIP dialer clients, and private voice VLAN networks.
 
