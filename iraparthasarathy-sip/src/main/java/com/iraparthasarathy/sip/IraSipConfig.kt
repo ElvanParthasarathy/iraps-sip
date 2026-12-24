@@ -39,7 +39,7 @@ data class IraSipConfig(
     val blockedNumbers: String = "",
     val autoRecordCalls: Boolean = false,
     val recordStereo: Boolean = true,
-    val recordFormat: IraRecordFormat = IraRecordFormat.WAV,
+    val recordFormat: IraRecordFormat = IraRecordFormat.M4A,
     val recordingAutoDeleteDays: Int = 30,
     val homeWifiOnly: Boolean = false,
     val homeWifiGateway: String = "",

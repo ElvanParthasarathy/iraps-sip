@@ -138,7 +138,7 @@ object IraSecretBox {
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
         val json = JSONObject(String(cipher.doFinal(ct), Charsets.UTF_8))
         val dtmf = runCatching { IraDtmfMode.valueOf(json.optString("dtmfMode", IraDtmfMode.AUTO.name)) }.getOrDefault(IraDtmfMode.AUTO)
-        val recFmt = runCatching { IraRecordFormat.valueOf(json.optString("recordFormat", IraRecordFormat.WAV.name)) }.getOrDefault(IraRecordFormat.WAV)
+        val recFmt = runCatching { IraRecordFormat.valueOf(json.optString("recordFormat", IraRecordFormat.M4A.name)) }.getOrDefault(IraRecordFormat.M4A)
         return base.copy(
             server = json.optString("server", base.server),
             port = json.optInt("port", 5060),
@@ -203,6 +203,12 @@ class IraSipSettingsStore(
                 .putInt(KEY_AUDIO_DEFAULTS_VER, AUDIO_DEFAULTS_VER)
                 .apply()
         }
+        if (prefs.getInt(KEY_REC_FORMAT_DEFAULTS_VER, 0) < REC_FORMAT_DEFAULTS_VER) {
+            prefs.edit()
+                .putString(KEY_REC_FORMAT, IraRecordFormat.M4A.name)
+                .putInt(KEY_REC_FORMAT_DEFAULTS_VER, REC_FORMAT_DEFAULTS_VER)
+                .apply()
+        }
         // Transparently migrate any legacy plaintext password to Keystore AES-256-GCM.
         val rawPw = prefs.getString(KEY_PASSWORD, "") ?: ""
         if (rawPw.isNotEmpty() && !IraSecretBox.isEncrypted(rawPw)) {
@@ -215,7 +221,7 @@ class IraSipSettingsStore(
 
     fun load(): IraSipConfig {
         val dtmfRaw = prefs.getString(KEY_DTMF_MODE, IraDtmfMode.AUTO.name) ?: IraDtmfMode.AUTO.name
-        val fmtRaw = prefs.getString(KEY_REC_FORMAT, IraRecordFormat.WAV.name) ?: IraRecordFormat.WAV.name
+        val fmtRaw = prefs.getString(KEY_REC_FORMAT, IraRecordFormat.M4A.name) ?: IraRecordFormat.M4A.name
         val rawPw = prefs.getString(KEY_PASSWORD, "") ?: ""
         return IraSipConfig(
             server = prefs.getString(KEY_SERVER, IraBsnlPreset.DEFAULT_SERVER) ?: IraBsnlPreset.DEFAULT_SERVER,
@@ -250,7 +256,7 @@ class IraSipSettingsStore(
             blockedNumbers = prefs.getString(KEY_BLOCKED_NUMS, "") ?: "",
             autoRecordCalls = prefs.getBoolean(KEY_AUTO_RECORD, false),
             recordStereo = prefs.getBoolean(KEY_RECORD_STEREO, true),
-            recordFormat = runCatching { IraRecordFormat.valueOf(fmtRaw) }.getOrDefault(IraRecordFormat.WAV),
+            recordFormat = runCatching { IraRecordFormat.valueOf(fmtRaw) }.getOrDefault(IraRecordFormat.M4A),
             recordingAutoDeleteDays = prefs.getInt(KEY_REC_AUTO_DELETE_DAYS, 30),
             homeWifiOnly = prefs.getBoolean(KEY_HOME_WIFI_ONLY, false),
             homeWifiGateway = prefs.getString(KEY_HOME_WIFI_GW, "") ?: "",
@@ -380,6 +386,8 @@ class IraSipSettingsStore(
         private const val KEY_AUTO_RECORD = "auto_record_calls"
         private const val KEY_RECORD_STEREO = "record_stereo"
         private const val KEY_REC_FORMAT = "record_format"
+        private const val KEY_REC_FORMAT_DEFAULTS_VER = "rec_format_defaults_ver"
+        private const val REC_FORMAT_DEFAULTS_VER = 1
         private const val KEY_REC_AUTO_DELETE_DAYS = "rec_auto_delete_days"
         private const val KEY_HOME_WIFI_ONLY = "home_wifi_only"
         private const val KEY_HOME_WIFI_GW = "home_wifi_gw"

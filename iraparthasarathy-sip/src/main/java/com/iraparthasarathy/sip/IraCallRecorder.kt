@@ -55,7 +55,7 @@ class IraCallRecorder(
 
     @Volatile private var recording = false
     private var stereoMode = true
-    private var recordFormat = IraRecordFormat.WAV
+    private var recordFormat = IraRecordFormat.M4A
     private var outStream: BufferedOutputStream? = null
     private var tempFile: File? = null
     private var targetDisplayName = ""
@@ -69,7 +69,7 @@ class IraCallRecorder(
     fun start(
         remoteNumber: String,
         stereo: Boolean,
-        format: IraRecordFormat = IraRecordFormat.WAV
+        format: IraRecordFormat = IraRecordFormat.M4A
     ) {
         synchronized(lock) {
             stopInternal(autoDeleteDays = 0)
