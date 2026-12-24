@@ -77,7 +77,7 @@ class IraCallRecorder(
             stereoMode = stereo
             recordFormat = format
             val label = resolveContactDisplayName(appContext, remoteNumber)
-            val safeLabel = sanitizeName(label)
+            val safeLabel = sanitizeName(label, fallback = remoteNumber)
             val stamp = stampFmt.format(Date())
             // Write raw PCM temp file during call; encode to M4A or wrap WAV header atomically on hangup.
             val ext = if (format == IraRecordFormat.M4A) "m4a" else "wav"
@@ -393,9 +393,20 @@ class IraCallRecorder(
         raf.write(hdr.array())
     }
 
-    private fun sanitizeName(raw: String): String {
-        val cleaned = raw.trim().replace(Regex("[^A-Za-z0-9+ _-]"), "").trim().take(36)
-        return cleaned.ifEmpty { "Unknown" }
+    private fun sanitizeName(raw: String, fallback: String = ""): String {
+        fun clean(value: String): String =
+            value
+                .replace(Regex("""[\\/:*?"<>|\u0000-\u001F\u007F]"""), "")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+                .trimEnd('.')
+                .take(64)
+                .trim()
+
+        val primary = clean(raw)
+        if (primary.isNotEmpty()) return primary
+        val alt = clean(fallback)
+        return alt.ifEmpty { "Unknown" }
     }
 
     companion object {
