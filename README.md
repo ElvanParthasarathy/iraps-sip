@@ -1,8 +1,10 @@
-# iraparthasarathy-sip (Private BSNL FTTH Engine)
+# iraparthasarathy-sip (`iraps-sip`) — Pure-Kotlin Android SIP & RTP Engine
 
-Pure-Kotlin, zero-NDK Android library (`.aar`) built specifically for **BSNL FTTH SIP calling** over private voice VLANs and double-NAT home networks.
+Pure-Kotlin, zero-NDK Android VoIP library (`.aar`) built for **BSNL FTTH SIP calling**, custom Android SIP dialer clients, and private voice VLAN networks.
 
-> **Private Use:** No credentials or passwords are hardcoded in this library. Pass credentials at runtime from your host dialer Settings screen or store them app-locally with `IraSipSettingsStore` (`MODE_PRIVATE`).
+Used in **[BSNL Voice](https://github.com/ElvanParthasarathy/bsnl-voice)** ([App page & screenshots](https://elvanparthasarathy.vercel.app/products/bsnl-voice)).
+
+> **Security:** No credentials or passwords are hardcoded in this library. Pass credentials at runtime from your host dialer Settings screen or store them app-locally with `IraSipSettingsStore` (`MODE_PRIVATE`).
 
 ## Built-In Proven Fixes
 - Auto `Via:` / `Contact:` / SDP `c=IN IP4` rewrite from server `Via: received=` (fixes `RX=0` on BSNL).
